@@ -40,7 +40,9 @@ else
 fi
 
 # Python Helper (Read-Only)
-cat > /tmp/mc_launcher_helper.py << 'EOF'
+helper=$(mktemp)
+trap 'rm -f "$helper"' EXIT
+cat > "$helper" << 'EOF'
 import json, sys, os
 cmd = sys.argv[1]
 json_path = sys.argv[2]
@@ -64,20 +66,20 @@ elif cmd == 'assetindex':
 EOF
 
 # Build Classpath
-CP_LIBS=$(python3 /tmp/mc_launcher_helper.py classpath "$VERSION_JSON" "$MODRINTH_DIR/libraries")
+CP_LIBS=$(python3 "$helper" classpath "$VERSION_JSON" "$MODRINTH_DIR/libraries")
 CLASSPATH="$CP_LIBS:$VERSION_DIR/$MC_VERSION.jar"
 
 # Get Metadata
-MAIN_CLASS=$(python3 /tmp/mc_launcher_helper.py mainclass "$VERSION_JSON")
-ASSET_INDEX=$(python3 /tmp/mc_launcher_helper.py assetindex "$VERSION_JSON")
+MAIN_CLASS=$(python3 "$helper" mainclass "$VERSION_JSON")
+ASSET_INDEX=$(python3 "$helper" assetindex "$VERSION_JSON")
 
-rm /tmp/mc_launcher_helper.py
+rm "$helper"
 
 # Launch
 echo "Launching Minecraft $MC_VERSION..."
 mkdir -p "$GAME_DIR"
 
-"$JAVA_CMD" \
+exec "$JAVA_CMD" \
     -XstartOnFirstThread \
     -Xmx2G \
     -Djava.library.path="$NATIVES_DIR" \
@@ -94,6 +96,4 @@ mkdir -p "$GAME_DIR"
     --uuid "$UUID" \
     --accessToken "$ACCESS_TOKEN" \
     --userType msa \
-    --versionType release &
-
-echo "$!" > "$GAME_DIR/java.pid"
+    --versionType release

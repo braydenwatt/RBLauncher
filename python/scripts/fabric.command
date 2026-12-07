@@ -117,7 +117,7 @@ if [ -z "$CLASSPATH" ]; then
 fi
 
 # --- Java Setup ---
-if [ ! -x "$JAVA_PATH" ]; then
+if ! command -v "$JAVA_PATH" >/dev/null 2>&1; then
     echo -e "\033[0;31m[ERROR]\033[0m Invalid Java Path: $JAVA_PATH"
     exit 1
 fi
@@ -134,7 +134,7 @@ echo -e "\033[0;32m[INFO]\033[0m Launching Fabric $FABRIC_VERSION on Minecraft $
 # --- Launch ---
 mkdir -p "$GAME_DIR"
 
-"$JAVA_PATH" \
+exec "$JAVA_PATH" \
   -XstartOnFirstThread \
   -Xmx2G \
   -Xms512M \
@@ -144,7 +144,7 @@ mkdir -p "$GAME_DIR"
   -Dorg.lwjgl.system.SharedLibraryExtractPath="$NATIVES_DIR" \
   -Dio.netty.native.workdir="$NATIVES_DIR" \
   -Dminecraft.launcher.brand="RBLauncher" \
-  -Dminecraft.launcher.version="2.0.4" \
+  -Dminecraft.launcher.version="2.0.5" \
   -cp "$CLASSPATH" \
   "$MAIN_CLASS" \
   -DFabricMcEmu= net.minecraft.client.main.Main \
@@ -156,7 +156,4 @@ mkdir -p "$GAME_DIR"
   --uuid "$UUID" \
   --accessToken "$ACCESS_TOKEN" \
   --userType msa \
-  --width 854 --height 480 \
-  &
-
-echo "$!" > "$GAME_DIR/java.pid"
+  --width 854 --height 480

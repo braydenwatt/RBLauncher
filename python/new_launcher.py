@@ -7,6 +7,9 @@ import threading
 import re
 import time
 import webbrowser
+import hashlib
+import uuid
+from install_metrics import InstallMetrics
 import requests
 import zipfile
 import urllib.request
@@ -39,8 +42,8 @@ GAME_DIR = os.path.expanduser("~/Library/Application Support/ReallyBadLauncher")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DIR = os.path.dirname(BASE_DIR)
 ICONS_DIR = os.path.join(PROJECT_DIR, ".icons")
-APP_ICON_PATH = os.path.join(ICONS_DIR, "rbldawn.png") 
-APP_ICON_PATH2 = os.path.join(ICONS_DIR, "icon.png") 
+APP_ICON_PATH = os.path.join(ICONS_DIR, "rbldawn.png")
+APP_DOCK_ICON_PATH = os.path.join(ICONS_DIR, "icon.png")
 QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
 
 
@@ -2243,22 +2246,26 @@ class InstallationWorker(QObject):
         if modloader == "Fabric":
             self.progress.emit(f"Installing Fabric for {version}...")
             # Default fabric version if not specified
-            fabric_ver = self.instance_data.get('fabric_version', 'latest')
+            fabric_ver = self.instance_data.get("fabric_version") or "latest"
+            if fabric_ver == "latest":
+                response = requests.get(f"https://meta.fabricmc.net/v2/versions/loader/{version}", timeout=10)
+                response.raise_for_status()
+                loaders = response.json()
+                if not loaders:
+                    raise RuntimeError(f"No Fabric loaders are available for Minecraft {version}.")
+                fabric_ver = loaders[0]["loader"]["version"]
+                self.instance_data["fabric_version"] = fabric_ver
             script = os.path.join(scripts_dir, "install_fabric.sh")
             
-            if os.path.exists(script):
-                self.execute_process([script, version, fabric_ver, self.java_path])
-            else:
-                self.progress.emit(f"Error: Script not found at {script}")
+            if not self.execute_process([script, version, fabric_ver, self.java_path]) and not self._should_stop:
+                raise RuntimeError("Fabric installation failed. See the installation log.")
 
         elif modloader == "Vanilla":
             self.progress.emit(f"Downloading Vanilla {version}...")
             script = os.path.join(scripts_dir, "download_vanilla.sh")
             
-            if os.path.exists(script):
-                self.execute_process([script, version, self.java_path])
-            else:
-                self.progress.emit(f"Error: Script not found at {script}")
+            if not self.execute_process([script, version, self.java_path]) and not self._should_stop:
+                raise RuntimeError("Vanilla installation failed. See the installation log.")
 
 # ============================
 # FULL MANAGE MODS PAGE (DROP-IN)
@@ -3955,13 +3962,14 @@ class LauncherV2(QMainWindow):
     avatar_ready = pyqtSignal(QPixmap)
     log_output = pyqtSignal(str) # ✅ NEW: Signal for logs
 
+    game_ready = pyqtSignal(str)
     instance_started = pyqtSignal(str)
     instance_stopped = pyqtSignal(str)
 
     def __init__(self):
         super().__init__()
         # --------- VERSION CONFIG ----------
-        self.APP_VERSION = "2.0.4"
+        self.APP_VERSION = "2.0.5"
         self.UPDATE_API_URL = "https://raw.githubusercontent.com/braydenwatt/RBLauncher/main/version_manifest.json"
 
         self.setWindowTitle(f"RBLauncher: Dusk (v{self.APP_VERSION})")
@@ -3998,6 +4006,7 @@ class LauncherV2(QMainWindow):
 
         # load config
         self.load_config()
+        self.install_metrics = InstallMetrics(GAME_DIR)
         self.update_launch_auth_state()
 
         # UI
@@ -4031,10 +4040,48 @@ class LauncherV2(QMainWindow):
         self.pages.setCurrentWidget(self.page_home)   # stay on home
         self.mc_feed_loaded.connect(self._set_mc_updates_items)
         self.mc_feed_done.connect(self._mc_feed_done_ui)
+        self.game_ready.connect(self.mark_instance_last_played)
         self.instance_started.connect(self._on_instance_state_changed)
-        self.instance_stopped.connect(self._on_instance_state_changed)
+        self.instance_stopped.connect(self._on_instance_stopped)
 
         QTimer.singleShot(2000, self.check_for_app_updates)
+        self._metrics_timer = QTimer(self)
+        self._metrics_timer.timeout.connect(self.install_metrics.report)
+        self._metrics_timer.start(60 * 60_000)
+        QTimer.singleShot(3000, self.offer_usage_statistics)
+
+    def offer_usage_statistics(self):
+        if self.install_metrics.configured and not self.install_metrics.has_choice:
+            self.open_usage_settings()
+        else:
+            self.install_metrics.report()
+
+    def open_usage_settings(self):
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Usage statistics")
+        dialog.setText("Send randomized installation ID?")
+        dialog.setInformativeText(
+            "When enabled, RBLauncher sends a random installation ID up to "
+            "once a day. The Worker stores a day-specific hash to deduplicate "
+            "reports, not the raw ID. You can turn sharing off here anytime."
+        )
+        share = QCheckBox("Share usage statistics")
+        share.setChecked(
+            self.install_metrics.enabled if self.install_metrics.has_choice else True
+        )
+        share.setEnabled(self.install_metrics.configured)
+        dialog.setCheckBox(share)
+        save = dialog.addButton("Save choice", QMessageBox.AcceptRole)
+        cancel = dialog.addButton("Cancel", QMessageBox.RejectRole)
+        dialog.setDefaultButton(save)
+        dialog.setEscapeButton(cancel)
+        save.setEnabled(self.install_metrics.configured)
+        if not self.install_metrics.configured:
+            dialog.setInformativeText("Reporting is unavailable in this build.")
+        dialog.exec_()
+        if dialog.clickedButton() == save:
+            self.install_metrics.set_enabled(True)
+            self.install_metrics.report()
 
     # ---------------- APP UPDATE LOGIC ----------------
 
@@ -4084,15 +4131,8 @@ class LauncherV2(QMainWindow):
     def is_authenticated(self) -> bool:
         return bool(self.access_token)
     def update_launch_auth_state(self):
-        logged_in = self.is_authenticated()
-
-        # Home page launch button
         if hasattr(self, "btn_launch_home"):
-            self.btn_launch_home.setEnabled(logged_in)
-
-        # Instance page launch button
-        if hasattr(self, "btn_launch_big"):
-            self.btn_launch_big.setEnabled(logged_in)
+            self.btn_launch_home.setEnabled(bool(self.instances_data))
 
     def _refresh_last_played_card(self):
         if not self.selected_instance_name or not hasattr(self, "card_last"):
@@ -4474,6 +4514,7 @@ class LauncherV2(QMainWindow):
             lay.addWidget(b)
 
         add_item("Launcher Settings", "Edit", self.open_settings)
+        add_item("Usage statistics", None, self.open_usage_settings)
         add_item("Open Launcher Folder", "Folder", lambda: subprocess.run(["open", GAME_DIR]))
 
         div = QFrame()
@@ -5126,7 +5167,7 @@ class LauncherV2(QMainWindow):
         # Identify target instance
         name = getattr(self, "last_played_instance", "")
         if not name or name not in self.instances_data:
-            name = self._pick_most_recent_instance() or next(iter(self.instances_data.keys()))
+            name = self._pick_most_recent_instance() or next(iter(self.instances_data), "")
         
         if not name: return
 
@@ -5141,57 +5182,17 @@ class LauncherV2(QMainWindow):
             self.launch_instance()
 
     def kill_instance(self, name):
-        """Terminates the subprocess for the given instance."""
-        # 1. Check if the instance is actually running/tracked
-        if name not in self.active_instances:
-            print(f"Instance {name} is not in active instances.")
+        """Stop the JVM owned by this launcher."""
+        process = self.active_instances.get(name)
+        if process is None:
             return
-
-        self.log_output.emit(f"[Manager] Stopping instance: {name}...")
-
         try:
-            # 2. Setup the script path
-            script_name = "kill.command"
-            launch_script = os.path.join(BASE_DIR, "scripts", script_name)
+            process.terminate()
+        except ProcessLookupError:
+            pass
+        except OSError as error:
+            self.log_output.emit(f"Could not stop {name}: {error}")
 
-            # 3. Prepare arguments
-            # Your bash script builds the path using the name, so we just pass 'name'.
-            # If you passed a full path here, the bash script would double it up.
-            args = [launch_script, name] 
-            
-            kill_thread = threading.Thread(target=self._run_kill_thread, args=(args,))
-            kill_thread.start()
-
-        except Exception as e:
-            print(f"Error preparing to kill process: {e}")
-
-    def _run_kill_thread(self, args):
-        if args[0].endswith(".command") or args[0].endswith(".sh"):
-            subprocess.run(["chmod", "+x", args[0]])
-        def runner():
-            try:
-                process = subprocess.Popen(
-                    args,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                    universal_newlines=True
-                )
-                
-                # Stream output
-                for line in process.stdout:
-                    # Emit signal instead of printing
-                    self.log_output.emit(line.strip())
-                    
-                process.wait()
-                
-            except Exception as e:
-                self.log_output.emit(f"Error killing instance: {str(e)}")
-
-        # Start the background thread
-        threading.Thread(target=runner, daemon=True).start()
-        
 
     def build_launcher_page(self, parent):
         outer = QVBoxLayout(parent)
@@ -6007,11 +6008,11 @@ class LauncherV2(QMainWindow):
                 msg_box.setText("You are not signed in. Would you like to continue in offline mode or cancel?")
                 
                 continue_button = msg_box.addButton("Continue Offline", QMessageBox.AcceptRole)
-                cancel_button = msg_box.addButton("Cancel", QMessageBox.RejectRole)
+                msg_box.addButton("Cancel", QMessageBox.RejectRole)
                 
                 msg_box.exec()
 
-                if msg_box.clickedButton() == cancel_button:
+                if msg_box.clickedButton() != continue_button:
                     return
 
         # 2. Selection Check
@@ -6024,9 +6025,6 @@ class LauncherV2(QMainWindow):
             self.kill_instance(self.selected_instance_name)
             return
 
-        # 4. Record Stats (Only on launch)
-        self.mark_instance_last_played(self.selected_instance_name)
-
         print(f"[Launch] Starting: {self.selected_instance_name}")
         
         instance_data = self.instances_data.get(self.selected_instance_name, {})
@@ -6038,86 +6036,54 @@ class LauncherV2(QMainWindow):
         else:
             self.launch_vanilla_instance(version)
 
-    def get_latest_fabric_loader(self, game_version):
-        """Fetches the latest stable Fabric Loader version for a specific Minecraft version."""
-        url = f"https://meta.fabricmc.net/v2/versions/loader/{game_version}"
-        
-        try:
-            response = requests.get(url, timeout=5)
-            response.raise_for_status()
-            data = response.json()
-            
-            if data:
-                # The API returns a list sorted by newest first.
-                # We grab the first one. 
-                # You could also loop through to find the first where 'loader'['stable'] is True.
-                return data[0]['loader']['version']
-                
-        except Exception as e:
-            print(f"Failed to fetch Fabric version: {e}")
-            # Fallback to a safe default or handle error appropriately
-            return None 
-        
-        return None
-        
+    def _game_identity(self):
+        if self.is_authenticated():
+            return self.username, self.uuid, self.access_token
+
+        username = self.username or "Player"
+        digest = hashlib.md5(f"OfflinePlayer:{username}".encode("utf-8")).digest()
+        return username, uuid.UUID(bytes=digest, version=3).hex, "0"
+
     def launch_fabric_instance(self, version, instance_data):
-        """Prepare arguments for Fabric launch"""
-        script_name = "fabric.command"
-        launch_script = os.path.join(BASE_DIR, "scripts", script_name)
-        
-        # --- NEW LOGIC START ---
-        # Check if we need to resolve "latest"
-        fabric_version = instance_data.get('fabric_version', "latest")
-        
-        if fabric_version == "latest":
-            print(f"Resolving latest Fabric Loader for Minecraft {version}...")
-            fetched_version = self.get_latest_fabric_loader(version)
-            
-            if fetched_version:
-                fabric_version = fetched_version
-                print(f"Resolved Fabric Loader: {fabric_version}")
-            else:
-                # Handle offline/error case - maybe default to a known safe version 
-                # or raise an error if you can't launch without it.
-                print("Could not resolve Fabric version, check internet connection.")
-                self.log_output.emit("Could not resolve Fabric version, check internet connection.")
-                return 
-        # --- NEW LOGIC END ---
+        fabric_version = instance_data.get("fabric_version")
+        if not fabric_version or fabric_version == "latest":
+            prefix = "fabric-loader-"
+            suffix = f"-{version}"
+            versions_dir = os.path.join(GAME_DIR, "versions")
+            installed = []
+            for folder in os.listdir(versions_dir):
+                if not folder.startswith(prefix) or not folder.endswith(suffix):
+                    continue
+                loader = folder[len(prefix):-len(suffix)]
+                path = os.path.join(versions_dir, folder)
+                if any(os.path.isfile(os.path.join(path, name)) for name in
+                       (f"{folder}.json", f"{prefix}{loader}.json")):
+                    installed.append(loader)
 
-        # ✅ Ensure we use self.java_path
-        java_exec = self.java_path if self.java_path else "java"
+            if not installed:
+                QMessageBox.warning(self, "Fabric unavailable",
+                                    f"Install Fabric for Minecraft {version} before launching.")
+                return
+            fabric_version = max(installed, key=lambda loader: (
+                tuple(int(part) for part in loader.split("-")[0].split(".")
+                      if part.isdigit()), "-" not in loader, loader
+            ))
 
+        username, player_id, token = self._game_identity()
         args = [
-            launch_script, 
-            self.username, 
-            self.uuid, 
-            version, 
-            fabric_version, 
-            self.access_token, 
-            self.selected_instance_name, 
-            java_exec # ✅ Passed here
+            os.path.join(BASE_DIR, "scripts", "fabric.command"),
+            username, player_id, version, fabric_version, token,
+            self.selected_instance_name, self.java_path or "java",
         ]
-        
         self._run_launch_thread(args)
 
     def launch_vanilla_instance(self, version):
-        """Prepare arguments for Vanilla launch"""
-        script_name = "launch_vanilla.command"
-        launch_script = os.path.join(BASE_DIR, "scripts", script_name)
-        
-        # ✅ Ensure we use self.java_path
-        java_exec = self.java_path if self.java_path else "java"
-
+        username, player_id, token = self._game_identity()
         args = [
-            launch_script, 
-            self.username, 
-            self.uuid, 
-            version, 
-            self.access_token, 
-            self.selected_instance_name, 
-            java_exec # ✅ Passed here
+            os.path.join(BASE_DIR, "scripts", "launch_vanilla.command"),
+            username, player_id, version, token,
+            self.selected_instance_name, self.java_path or "java",
         ]
-
         self._run_launch_thread(args)
 
     def _handle_log_output(self, text):
@@ -6129,55 +6095,40 @@ class LauncherV2(QMainWindow):
             sb.setValue(sb.maximum())
 
     def _run_launch_thread(self, args):
-        """Executes the subprocess in a separate thread to prevent GUI freezing"""
-        
-        # Clear previous logs on new launch
-        if hasattr(self, 'log_view'):
+        instance_name = self.selected_instance_name
+        if hasattr(self, "log_view"):
             self.log_view.clear()
-            self.log_view.append(f"Executing command:\n{' '.join(args)}\n")
 
-        # Ensure script is executable (Mac/Linux)
-        if args[0].endswith(".command") or args[0].endswith(".sh"):
-            subprocess.run(["chmod", "+x", args[0]])
+        try:
+            process = subprocess.Popen(
+                ["/bin/bash", *args], stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, errors="replace",
+            )
+        except OSError as error:
+            self.log_output.emit(f"Error launching {instance_name}: {error}")
+            return
+
+        self.active_instances[instance_name] = process
+        self.instance_started.emit(instance_name)
 
         def runner():
-            instance_name = self.selected_instance_name
-            active_name = instance_name
+            game_ready = False
             try:
-                process = subprocess.Popen(
-                    args,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                    universal_newlines=True
-                )
-                
-                # Register active process
-                self.active_instances[instance_name] = process
-                
-                # Emit signal that instance has started
-                self.instance_started.emit(active_name)
-                
-                # Stream output
-                for line in process.stdout:
-                    # Emit signal instead of printing
-                    self.log_output.emit(line.strip())
-                    
-                process.wait()
-                self.log_output.emit(f"\nProcess finished with exit code: {process.returncode}")
-                
-            except Exception as e:
-                self.log_output.emit(f"Error launching instance: {str(e)}")
+                with process.stdout:
+                    for line in process.stdout:
+                        if not game_ready and "]: Setting user:" in line:
+                            game_ready = True
+                            self.game_ready.emit(instance_name)
+                        self.log_output.emit(line.rstrip())
+                self.log_output.emit(f"Process finished with exit code: {process.wait()}")
             finally:
-                # Cleanup
-                if instance_name in self.active_instances:
-                    del self.active_instances[instance_name]
+                self.instance_stopped.emit(instance_name)
 
-                # Emit signal that instance stopped
-                self.instance_stopped.emit(active_name)
-        # Start the background thread
         threading.Thread(target=runner, daemon=True).start()
+
+    def _on_instance_stopped(self, instance_name):
+        self.active_instances.pop(instance_name, None)
+        self._on_instance_state_changed(instance_name)
 
     def _on_instance_state_changed(self, instance_name):
         """Slot called when any instance starts or stops."""
@@ -6311,6 +6262,7 @@ class LauncherV2(QMainWindow):
         if not hasattr(self, "btn_launch_home"):
             return
 
+        self.btn_launch_home.setEnabled(bool(self.instances_data))
         if not self.instances_data:
             self.btn_launch_home.setText("Launch last played")
             return
@@ -6361,22 +6313,10 @@ class LauncherV2(QMainWindow):
     def configure_resolution(self):
         print("TODO: resolution UI")
 
-class LoggerWriter:
-    def __init__(self, filepath):
-        self.terminal = sys.stdout
-        self.log = open(filepath, "a", buffering=1)
-
-    def write(self, message):
-        # Optional: write to terminal only if NOT production
-        # self.terminal.write(message) 
-        self.log.write(message)
-
-    def flush(self):
-        self.log.flush()
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    app.setWindowIcon(QIcon(APP_ICON_PATH2))
+    app.setWindowIcon(QIcon(APP_DOCK_ICON_PATH))
     app.setApplicationName("RBLauncher: Dusk")
     w = LauncherV2()
     w.show()

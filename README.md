@@ -15,7 +15,7 @@ A lightweight Python-based Minecraft launcher.
 > For version 2.0.3+ simply download the Source code (zip).
 <img width="1197" height="785" alt="Screenshot 2025-12-20 at 12 31 59 AM" src="https://github.com/user-attachments/assets/a1f13b6b-1a4e-4cbe-a7f7-3fa945331cc5" />
 
-2. Download "Java 21 JDK" from Self Service. DOWNLOAD JAVA 25 for new verions of minecraft to work!!
+2. Download "Java 21 JDK" from Self Service.
 <img width="800" height="648" alt="Screenshot 2025-12-20 at 12 22 59 AM" src="https://github.com/user-attachments/assets/c7ac74c1-a8b5-4589-8810-590e8b1e60cd" />
 
 3. Extract the zip and right click on the folder. Press "New Terminal at Folder."
@@ -43,3 +43,45 @@ A lightweight Python-based Minecraft launcher.
 
 If you encounter any bugs or issues you can lmk.
 
+
+## Release updates
+
+The launcher checks `main/version_manifest.json` on startup. When its version
+is higher, the app offers to open the release page. Users download and install
+the new copy themselves. Publish the tagged release before updating the manifest
+on `main`. Local instances and settings live under
+`~/Library/Application Support/ReallyBadLauncher`.
+
+## Usage statistics
+
+On first launch, the usage prompt is checked by default. Users can uncheck it
+or change their choice under the profile menu → Usage statistics. With sharing
+enabled, the client keeps a random installation ID in the user profile and
+sends it at most once per UTC day. The Worker hashes the ID with the day before
+storing it, so it can count each installation once per day without storing the
+raw ID or linking its hashes across days. The public endpoint can still be
+called with fabricated IDs and its counts inflated.
+
+Deploy `metrics/worker.js` as the Cloudflare Worker, with a D1 binding named
+`COUNTS` and a table with this schema:
+
+```sql
+CREATE TABLE daily_installations (
+    day TEXT NOT NULL,
+    installation_hash TEXT NOT NULL,
+    PRIMARY KEY (day, installation_hash)
+);
+```
+
+Get daily unique counts with:
+
+```sql
+SELECT day, COUNT(*) AS installations
+FROM daily_installations
+GROUP BY day
+ORDER BY day DESC;
+```
+
+The client endpoint is set in `python/install_metrics.py`; override it with
+`RBLAUNCHER_METRICS_URL` for testing. Keep the disclosure and choice so users
+know what the app sends.
